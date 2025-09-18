@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-*.log
+dist/
+build/
+
+# Python (ML)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Env & local configs
+.env
+.env.*
+**/.env
+config/keys.js
+**/uploads/
+uploads/
+
+# Frontend (if present later)
+client/node_modules/
+client/build/
+
+# Misc
+*.log

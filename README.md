@@ -662,7 +662,7 @@ Administrative plane:
 - Minimal own state  
 - Mostly queries across other domains  
 
-## 📈 Dynamic Pricing Model (FastAPI, 8000)
+## Dynamic Pricing Model (FastAPI, 8000)
 
 ### Purpose
 Predict `estimated_price` during ride creation based on features:  
@@ -884,7 +884,7 @@ By emitting a `ride-completed` event, the **Rides Service** hands off billing wo
 
 ---
 
-### 🧩 Topic Specification
+### Topic Specification
 
 | Topic            | Purpose                               | Producer        | Consumer              | Partitions | Replication | Key             |
 |------------------|---------------------------------------|-----------------|-----------------------|-----------:|------------:|-----------------|
@@ -896,7 +896,7 @@ By emitting a `ride-completed` event, the **Rides Service** hands off billing wo
 
 ---
 
-### 📦 Event Schema (JSON)
+### Event Schema (JSON)
 
 ```json
 {
@@ -917,4 +917,786 @@ By emitting a `ride-completed` event, the **Rides Service** hands off billing wo
   }
 }
 ```
+
+### Schema Notes
+- Include **`eventType`** & **`version`** to evolve payloads safely.  
+- **`traceId`** helps correlate logs across Rides ↔ Kafka ↔ Billing.  
+
+---
+
+### Producer Logic (Rides Service)
+
+- Emit exactly **one** event when status transitions to `completed`.  
+- Use **synchronous confirmation** (`await Kafka produce`) or buffered with retry/backoff.  
+- Attach **`rideId`** as the message key.  
+
+**Example (Node.js with kafkajs)**
+
+```js
+import { Kafka } from "kafkajs";
+const kafka = new Kafka({ clientId: "rides", brokers: [process.env.KAFKA_BROKERS] });
+const producer = kafka.producer();
+
+await producer.connect();
+await producer.send({
+  topic: "ride-completed",
+  messages: [{
+    key: ride.rideId,
+    value: JSON.stringify({
+      eventType: "ride-completed",
+      version: 1,
+      rideId: ride.rideId,
+      driverId: ride.driverId,
+      customerId: ride.customerId,
+      distanceKm: ride.distanceKm,
+      predictedPrice: ride.estimatedPrice,
+      actualPrice: ride.actualPrice,
+      startedAt: ride.startedAt,
+      endedAt: ride.endedAt,
+      metadata: { source: "rides-service", emittedAt: new Date().toISOString(), traceId }
+    })
+  }]
+});
+```
+### Consumer Logic (Billing Service)
+
+- **At-least-once** processing → commit offset only after successful upsert.  
+- **Idempotency:** `billing` collection has a **unique index on `rideId`**; consumer performs **upsert by `rideId`** to avoid duplicates.  
+- **Failure handling:** retry with backoff; if still failing, log & (optional) publish to a **DLQ** topic.  
+
+**Example (Node.js with kafkajs)**
+
+```js
+import { Kafka } from "kafkajs";
+const kafka = new Kafka({ clientId: "billing", brokers: [process.env.KAFKA_BROKERS] });
+const consumer = kafka.consumer({ groupId: "billing-consumer-group" });
+
+await consumer.connect();
+await consumer.subscribe({ topic: "ride-completed", fromBeginning: false });
+
+await consumer.run({
+  eachMessage: async ({ topic, partition, message }) => {
+    const payload = JSON.parse(message.value.toString());
+    try {
+      // Upsert by rideId (idempotent)
+      await BillingModel.updateOne(
+        { rideId: payload.rideId },
+        {
+          $set: {
+            driverId: payload.driverId,
+            customerId: payload.customerId,
+            predictedPrice: payload.predictedPrice,
+            actualPrice: payload.actualPrice,
+            distanceKm: payload.distanceKm,
+            startedAt: new Date(payload.startedAt),
+            endedAt: new Date(payload.endedAt),
+            status: "created",
+            updatedAt: new Date()
+          },
+          $setOnInsert: { billingId: `BILL-${Date.now()}`, createdAt: new Date() }
+        },
+        { upsert: true }
+      );
+      // offset is auto-committed by kafkajs unless manual commit mode is enabled
+    } catch (err) {
+      console.error("Billing consume error:", err);
+      // Optional Dead Letter Queue (DLQ)
+      // await dlqProducer.send({
+      //   topic: "ride-completed.DLQ",
+      //   messages: [{ key: payload.rideId, value: JSON.stringify(payload) }]
+      // });
+    }
+  }
+});
+```
+
+## Reliability & Backpressure
+
+- **At-least-once + idempotent upsert** → safe duplicates, never double-charge.  
+- **Consumer group scaling:** run N billing instances → Kafka partitions are divided → linear throughput gains (bounded by partitions).  
+- **Backpressure:** if Billing lags, Kafka buffers messages durably; Rides remains fast.  
+- **Retries:** exponential backoff on transient DB/Redis errors.  
+
+---
+
+## Local Operations (Docker)
+
+**Create topic (if auto-create disabled):**
+```bash
+docker exec -it kafka kafka-topics \
+  --create --topic ride-completed \
+  --bootstrap-server kafka:9092 \
+  --partitions 3 --replication-factor 1
+```
+
+## Describe topic:
+```bash
+docker exec -it kafka kafka-topics \
+  --describe --topic ride-completed \
+  --bootstrap-server kafka:9092
+```
+
+## Consume (debug):
+```bash
+docker exec -it kafka kafka-console-consumer \
+  --bootstrap-server kafka:9092 \
+  --topic ride-completed --from-beginning
+```
+
+## Produce (debug):
+```bash
+docker exec -it kafka kafka-console-producer \
+  --broker-list kafka:9092 --topic ride-completed
+# paste a JSON line and press Enter to send
+```
+
+> In **Docker Compose**, services reach Kafka via the hostname `kafka:9092`.  
+> On host tools, use the advertised listener `localhost:29092` (if configured).  
+
+---
+
+## Monitoring & Observability
+
+- **Metrics to watch:** consumer lag per partition, produce/consume rates, error counts, retry counts.  
+- **Logging:** include `traceId` across Rides → Kafka → Billing to correlate events.  
+- **Future:** add Prometheus exporters (e.g., **Burrow** for consumer lag) + Grafana dashboards.  
+
+---
+
+## Design Rationale (Interview Notes)
+
+- **Why Kafka?** Asynchronous decoupling improves ride throughput and system resilience vs. synchronous billing API calls.  
+- **Why at-least-once (not exactly-once)?** Simpler + robust with idempotent DB upserts; operationally safer than coordinated transactions.  
+- **Why key by `rideId`?** Ensures per-ride ordering and simplifies idempotent consumer logic.  
+- **What about DLQ?** Optional safety net for poison messages; keeps main consumer healthy while problematic events are quarantined.  
+
+
+---
+## 9️⃣ Redis Caching Strategy
+
+To reduce **MongoDB query load** and deliver **sub-200ms responses** on hot paths, the system uses **Redis** as a distributed in-memory cache.
+
+Redis follows a **cache-aside pattern**:  
+1. Service checks Redis first.  
+2. On cache miss → query MongoDB → return result + populate Redis with TTL.  
+3. On updates → invalidate affected cache keys.
+
+---
+
+### Cached Keys
+
+| Key Pattern                        | Value                               | TTL  | Writer Service | Reader Services |
+|-----------------------------------|-------------------------------------|-----:|----------------|-----------------|
+| `driver:search:{q}`               | JSON list of drivers for search      | 60s | Drivers        | Rides, Admin    |
+| `driver:summary:{driverId}`       | Aggregated stats for profile/dashboard | 60s | Drivers        | Admin           |
+| `rides:byDriver:{driverId}`       | List of rides for driver             | 60s | Rides          | Admin           |
+| `billing:byUser:{userId}:{role}`  | Bills for customer/driver            | 60s | Billing        | Admin, Customer |
+| `stats:revenue:day:{YYYY-MM-DD}`  | Revenue + ride counts for day        | 300s| Billing/Admin  | Admin dashboard |
+
+---
+
+### Cache Invalidation Rules
+
+- **Driver profile update** → `DEL driver:search:*` and `driver:summary:{driverId}`.  
+- **New ride / status update** → `DEL rides:byDriver:{driverId}`.  
+- **Billing created/updated** → `DEL billing:byUser:*` and `stats:revenue:day:*`.  
+- Admin dashboards refresh every 5 minutes → Redis keys expire naturally.
+
+---
+
+### Flow Example — Nearby Driver Search
+
+```mermaid
+sequenceDiagram
+  participant C as Customer
+  participant R as Rides Service
+  participant D as Drivers Service
+  participant X as Redis
+  participant M as MongoDB
+
+  C->>R: GET /api/rides/nearby-drivers?lat=..&lng=..
+  R->>X: Check key driver:search:{lat}:{lng}
+  alt Cache hit
+    X-->>R: Cached drivers (ms response)
+  else Cache miss
+    R->>D: Fetch drivers in area
+    D->>M: Geo query (Haversine in Mongo)
+    M-->>D: Drivers list
+    D-->>R: Drivers list
+    R->>X: Cache result (TTL 60s)
+  end
+  R-->>C: Driver list
+```
+## Impact on Performance
+
+- **Baseline (B):** Every request hits MongoDB → latency spikes under load.  
+- **B+S (Base + SQL Caching):** Redis absorbs hot read traffic → **p95 latency cut by ~40%**, throughput ↑.  
+- **B+S+K (Base + Redis + Kafka):** Billing async + Redis caching → **smoothest performance**; Mongo load reduced drastically.  
+
+> See performance graphs in **Section 14 — Load Testing**.  
+
+---
+
+## Design Rationale
+
+- **Why cache-aside?** Simple, widely used; services decide what to cache.  
+- **Why short TTLs (60s–300s)?** Keeps data fresh (drivers move constantly, revenue updates every few mins).  
+- **Why Redis over in-process cache?** Distributed; works across multiple service instances → safe for horizontal scaling.  
+- **What about consistency?** Slight staleness tolerated (e.g., nearby drivers list). Strong consistency maintained via invalidation on updates.
+---
+
+
+## 🔟 Dynamic Pricing (ML Service)
+
+The platform includes a **machine learning microservice** to simulate **Uber's dynamic pricing** model.  
+This ensures fares reflect **demand, supply, and context** (time, location, conditions).
+
+---
+
+### Model Overview
+
+- **Framework:** FastAPI (Python) serving an **XGBoost regression model**.  
+- **Trained on:** Uber Fares Kaggle dataset (pickup/dropoff coordinates, datetime, passenger count, fare amount).  
+- **Serialization:** Model persisted via **joblib** for fast loading.  
+- **Serving:** Uvicorn ASGI server, containerized with Docker.  
+
+---
+
+### Feature Inputs
+
+| Feature          | Type     | Example | Why it matters |
+|------------------|----------|---------|----------------|
+| `distance_km`    | float    | `12.5`  | Longer trips → higher base fare |
+| `passenger_count`| int      | `1`     | More passengers → adjusted pricing |
+| `hour`           | int (0–23) | `18` (6 PM) | Captures rush hour patterns |
+| `day_of_week`    | int (0–6)| `5` (Friday) | Captures weekday vs weekend demand |
+| `is_weekend`     | binary   | `1`     | Surge more likely on weekends |
+| `is_night`       | binary   | `0`     | Night trips may have premiums |
+
+---
+
+### API Specification
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| `POST` | `/predict` | JSON with feature set | `{ "estimated_price": <float> }` |
+
+**Example Request**
+```bash
+curl -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "distance_km": 12.5,
+    "passenger_count": 1,
+    "hour": 18,
+    "day_of_week": 5,
+    "is_weekend": 1,
+    "is_night": 0
+  }'
+```
+**Example Response**
+```json
+{ "estimated_price": 21.37 }
+```
+
+## Integration in Ride Lifecycle
+
+1. **Customer books a ride** → `rides-service` calls **ML service** with trip features.  
+2. **ML service** returns predicted fare (`estimatedPrice`).  
+3. **Rides-service** persists the ride with this price.  
+4. After **ride completion** → **Billing** compares **predicted vs actual fare** → stores both for auditing.  
+
+---
+
+## Design Rationale (Interview Notes)
+
+- **Why separate ML service?** Decouples Python stack from Node.js services; can scale independently.  
+- **Why FastAPI?** Lightweight, async-friendly, production-ready for ML serving.  
+- **Why dynamic pricing?** Simulates real Uber “surge” behavior where supply-demand elasticity impacts pricing.  
+- **What if ML fails?** `rides-service` can fallback to a static formula (`distance × rate`).  
+
+## 1️⃣1️⃣ API Reference (Selected)
+
+The system exposes **REST APIs** across microservices.  
+Below are the most important endpoints, grouped by service, with examples.
+
+---
+
+## Rides Service (4001)
+
+**Create Ride**
+```http
+POST /api/rides
+Content-Type: application/json
+Authorization: Bearer <JWT>
+
+{
+  "customerId": "CUS-42",
+  "pickup": { "lat": 37.77, "lng": -122.42 },
+  "dropoff": { "lat": 37.79, "lng": -122.39 },
+  "passengerCount": 1
+}
+```
+
+**Example Response**
+```json
+{
+  "rideId": "RIDE-2025-0001",
+  "status": "in_progress",
+  "estimatedPrice": 21.37
+}
+```
+
+**Update Ride Status (→ triggers Kafka)**
+```http
+PATCH /api/rides/:id/status
+Authorization: Bearer <JWT>
+
+{ "status": "completed", "actualPrice": 22.10 }
+```
+------------------------------------------------------------
+
+# Drivers Service (4002)
+
+**Signup**
+```http
+POST /api/drivers/signup
+Content-Type: application/json
+
+{
+  "driverId": "DRV-100",
+  "email": "alex@demo.com",
+  "password": "SafePass123!",
+  "carDetails": { "make": "Toyota", "model": "Prius" }
+}
+```
+**Search Drivers (cached in Redis)**
+```http
+GET /api/drivers/search?q=Prius
+Authorization: Bearer <JWT>
+```
+------------------------------------------------------------
+
+# Customers Service (4003)
+**Signup**
+```http
+POST /api/customers/signup
+Content-Type: application/json
+
+{
+  "customerId": "CUS-42",
+  "email": "jane@demo.com",
+  "password": "SafePass123!",
+  "address": { "city": "San Jose", "state": "CA", "zip": "95123" }
+}
+```
+**Get Customer Profile**
+```http
+GET /api/customers/CUS-42
+Authorization: Bearer <JWT>
+```
+------------------------------------------------------------
+
+# Billing Service (4004)
+
+**Get Bill by Ride**
+```http
+GET /api/billing/rides/RIDE-2025-0001
+Authorization: Bearer <JWT>
+```
+
+**Example Response**
+```json
+{
+  "billingId": "BILL-17475391",
+  "rideId": "RIDE-2025-0001",
+  "predictedPrice": 21.37,
+  "actualPrice": 22.10,
+  "status": "created"
+}
+```
+
+**Search Bills**
+```http
+GET /api/billing/search?driverId=DRV-100&status=created
+Authorization: Bearer <JWT>
+```
+------------------------------------------------------------
+
+# Admin Service (4005)
+
+**Admin Login**
+```http
+POST /api/admin/login
+Content-Type: application/json
+
+{ "email": "admin@demo.com", "password": "AdminPass123!" }
+```
+
+**Get Revenue Stats**
+```http
+GET /api/admin/statistics/revenue
+Authorization: Bearer <JWT>
+```
+
+**Example Response**
+```json
+{
+  "date": "2025-09-18",
+  "totalRevenue": 12340.75,
+  "rides": 842
+}
+```
+------------------------------------------------------------
+
+# Dynamic Pricing Service (8000)
+
+**Predict Fare**
+```http
+POST /predict
+Content-Type: application/json
+
+{
+  "distance_km": 12.5,
+  "passenger_count": 1,
+  "hour": 18,
+  "day_of_week": 5,
+  "is_weekend": 1,
+  "is_night": 0
+}
+```
+
+**Example Response**
+```json
+{ "estimated_price": 21.37 }
+```
+
+## Notes
+
+- All **protected endpoints** require `Authorization: Bearer <JWT>`.  
+- JWT tokens embed **role claims** (`customer`, `driver`, `admin`) → enforced in route middleware.  
+- Responses are always in **JSON** format.  
+- Errors follow the structure:  
+  ```json
+  { "error": "Message" }
+
+
+## 1️⃣2️⃣ Deployment & Operations
+
+This section shows how to configure environments and run the full stack locally with Docker.  
+All services are **12-factor** style: configuration comes from **environment variables**.
+
+---
+
+### Environment Variables (Matrix)
+
+| Var | Rides | Drivers | Customers | Billing | Admin | ML | Infra | Notes |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|---|
+| `PORT` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | Service port (4001–4005, 8000) |
+| `NODE_ENV` | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | `development` \| `production` |
+| `MONGO_URI` | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | e.g. `mongodb://mongo:27017/uber_sim` or separate DBs per svc |
+| `REDIS_URL` | ✅ | ✅ | — | ✅ | ✅ | — | — | `redis://redis:6379` |
+| `KAFKA_BROKERS` | ✅ | — | — | ✅ | — | — | — | `kafka:9092` inside Docker |
+| `JWT_SECRET` | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | Same secret across Node services |
+| `ML_URL` | ✅ | — | — | — | — | — | — | `http://ml-service:8000/predict` |
+| `ALLOWED_ORIGINS` | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | CORS (comma-separated) |
+| `LOG_LEVEL` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | `info` \| `debug` |
+| `MODEL_PATH` | — | — | — | — | — | ✅ | — | e.g. `/app/models/xgb.joblib` |
+
+> Create `.env` files from `.env.example` under each service directory and populate these values.
+
+---
+
+### Docker Compose (Local)
+
+Save as `docker-compose.yml` in repo root (replace if you already have one).  
+This brings up **Mongo**, **Redis**, **Zookeeper**, **Kafka**, the **ML service**, and all **Node services**.
+
+```yaml
+version: "3.9"
+
+services:
+  mongo:
+    image: mongo:6
+    container_name: mongo
+    ports: [ "27017:27017" ]
+    volumes:
+      - mongo_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: uber_sim
+
+  redis:
+    image: redis:7
+    container_name: redis
+    ports: [ "6379:6379" ]
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    depends_on: [ zookeeper ]
+    ports:
+      - "29092:29092"   # host access
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://0.0.0.0:29092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  ml-service:
+    build:
+      context: ./services/dynamic_pricing_model
+      dockerfile: Dockerfile
+    container_name: ml-service
+    environment:
+      PORT: 8000
+      LOG_LEVEL: info
+      MODEL_PATH: /app/models/xgb.joblib
+    ports: [ "8000:8000" ]
+    depends_on: [ mongo ]
+
+  rides-service:
+    build:
+      context: ./services/rides
+      dockerfile: Dockerfile
+    container_name: rides-service
+    environment:
+      PORT: 4001
+      NODE_ENV: development
+      MONGO_URI: mongodb://mongo:27017/uber_rides
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      JWT_SECRET: change_me
+      ML_URL: http://ml-service:8000/predict
+      LOG_LEVEL: info
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+    ports: [ "4001:4001" ]
+    depends_on: [ mongo, redis, kafka, ml-service ]
+
+  drivers-service:
+    build:
+      context: ./services/drivers
+      dockerfile: Dockerfile
+    container_name: drivers-service
+    environment:
+      PORT: 4002
+      NODE_ENV: development
+      MONGO_URI: mongodb://mongo:27017/uber_drivers
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: change_me
+      LOG_LEVEL: info
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+    ports: [ "4002:4002" ]
+    depends_on: [ mongo, redis ]
+
+  customers-service:
+    build:
+      context: ./services/customers
+      dockerfile: Dockerfile
+    container_name: customers-service
+    environment:
+      PORT: 4003
+      NODE_ENV: development
+      MONGO_URI: mongodb://mongo:27017/uber_customers
+      JWT_SECRET: change_me
+      LOG_LEVEL: info
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+    ports: [ "4003:4003" ]
+    depends_on: [ mongo ]
+
+  billing-service:
+    build:
+      context: ./services/billing
+      dockerfile: Dockerfile
+    container_name: billing-service
+    environment:
+      PORT: 4004
+      NODE_ENV: development
+      MONGO_URI: mongodb://mongo:27017/uber_billing
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      JWT_SECRET: change_me
+      LOG_LEVEL: info
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+    ports: [ "4004:4004" ]
+    depends_on: [ mongo, redis, kafka ]
+
+  admin-service:
+    build:
+      context: ./services/admin
+      dockerfile: Dockerfile
+    container_name: admin-service
+    environment:
+      PORT: 4005
+      NODE_ENV: development
+      MONGO_URI: mongodb://mongo:27017/uber_admin
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: change_me
+      LOG_LEVEL: info
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+    ports: [ "4005:4005" ]
+    depends_on: [ mongo, redis, billing-service, rides-service, drivers-service, customers-service ]
+
+volumes:
+  mongo_data:
+```
+
+## Usage
+```bash
+# Build & start everything
+docker compose up -d --build
+
+# Check logs of a service
+docker compose logs -f rides-service
+
+# Stop
+docker compose down
+```
+
+## 1️⃣3️⃣ Local Development (Quick Guide)
+
+You can run services individually without Docker for fast testing.
+
+**Prereqs**
+- Node.js 18+, Python 3.10+  
+- MongoDB & Redis running locally (or via `docker compose up mongo redis`)  
+- Kafka (optional locally, required for billing events)
+
+---
+
+**Start a Service**
+Example: Rides Service
+```bash
+cd services/rides
+npm install
+npm run dev   # runs on http://localhost:4001
+```
+Repeat for other services (drivers → 4002, customers → 4003, billing → 4004, admin → 4005).
+
+**ML Service**
+```bash
+cd services/dynamic_pricing_model
+pip install -r requirements.txt
+uvicorn app:app --port 8000 --reload
+```
+**Seed Minimal Data**
+```bash
+# Create customer
+curl -X POST http://localhost:4003/api/customers/signup \
+  -H "Content-Type: application/json" \
+  -d '{"customerId":"CUS-42","email":"jane@demo.com","password":"Pass123"}'
+
+# Create driver
+curl -X POST http://localhost:4002/api/drivers/signup \
+  -H "Content-Type: application/json" \
+  -d '{"driverId":"DRV-100","email":"alex@demo.com","password":"Pass123"}'
+```
+**Frontend**
+```bash
+cd uber-frontend
+npm install
+npm run dev   # http://localhost:5173
+```
+
+
+## 1️⃣4️⃣ Performance & Load Testing
+
+Goal: demonstrate how **caching (Redis)** and **asynchronous billing (Kafka)** improve **latency, throughput, and stability** under load.
+
+### Method (High Level)
+- **Tool:** JMeter (HTTP test plan)
+- **Workload:** concurrent users hitting ride creation, search, status updates, billing queries
+- **Datasets:** thousands of drivers/customers/rides preloaded
+- **Scenarios:**  
+  - **B** = Baseline (MongoDB only)  
+  - **B+S** = Baseline + **Redis** cache  
+  - **B+S+K** = Redis + **Kafka** (async billing)
+
+### Results (Visuals)
+- **Avg Response Times — B vs B+S vs B+S+K**  
+  <img src="ss/Performance Comparison Chart Avg. response times across B, B+S, B+S+K.png">
+
+- **Aggregate Report — per-API response times & throughput**  
+  <img src="ss/Aggregate Report – Summary of response times and throughput per API.png">
+  
+- **Summary Report — overall metrics & success %**  
+   <img src="ss/Summary Report – Overall performance metrics and success percentage.png">
+
+### What the charts show (key takeaways)
+- **Caching pays first.** Moving from **B → B+S** (adding **Redis**) delivers the **largest drop in average & p95 latency** on read-heavy paths (driver search, history, stats) and **increases throughput** by offloading MongoDB.  
+- **Kafka stabilizes write flows.** Moving from **B+S → B+S+K** (adding **Kafka**) makes completion→billing **asynchronous**, so ride completion latency **stays low and predictable** even during spikes; **p95 tail** improves and error rates drop.  
+- **Dashboards stay snappy.** Admin analytics backed by **Redis** remain fast (<~200ms typical) while still reflecting fresh data via short TTLs + invalidation.  
+- **Resilience under load.** With Kafka, backpressure is absorbed by the broker; Billing catches up without blocking ride flows.
+
+### Comparative Summary (trend view)
+| Scenario   | Avg Latency | p95 Latency | Throughput | Error Rate |
+|------------|:-----------:|:-----------:|:----------:|:----------:|
+| **B**      |  higher  |  spiky    |  lower   |  higher |
+| **B+S**    |  lower   |  lower    |  higher  |  lower  |
+| **B+S+K**  |  lowest  |  most stable | highest |  lowest |
+
+> For exact values, see the three charts above.
+
+### Notes
+- **Why Redis first?** Hot-path reads dominate; caching yields immediate wins.  
+- **Why Kafka after Redis?** It removes a synchronous dependency (billing) from the critical path, improving tail latency and reliability at peak.  
+
+## 1️⃣5️⃣ Security, Reliability & Scalability
+
+### Security
+- **JWT auth** with role claims (customer, driver, admin)
+- **Passwords** hashed with bcrypt
+- **Input validation** (IDs, ratings, geo coords, media size/type)
+- **CORS** restricted to trusted origins
+- **Secrets** from `.env` (never hardcoded)
+
+### Reliability
+- **Idempotent billing** (unique `rideId`)
+- **Kafka at-least-once** + DB upsert → no double-charging
+- **Cache invalidation** rules keep Redis consistent
+- **Health checks** (`/healthz`) & structured logs with `traceId`
+
+### Scalability
+- **Microservices** scale independently (e.g., rides-service during spikes)
+- **Redis** absorbs hot reads, offloading MongoDB
+- **Kafka** buffers bursts → billing catches up asynchronously
+- **Docker/K8s** ready for horizontal scaling
+
+
+## 1️⃣6️⃣ Troubleshooting & FAQ
+
+**Kafka connection fails inside services**  
+- Use `kafka:9092` inside Docker, not `localhost`.  
+- From host tools (JMeter, CLI), use `localhost:29092`.
+
+**Redis not reachable**  
+- Check `REDIS_URL` (`redis://redis:6379` in Docker).  
+- Run `docker compose ps` to ensure container is up.
+
+**JWT errors (401 Unauthorized)**  
+- Token expired or missing `Authorization: Bearer <JWT>`.  
+- Re-login to get a fresh token.
+
+**CORS issues in frontend**  
+- Add your dev origin (`http://localhost:5173`) to `ALLOWED_ORIGINS` in each service.
+
+**MongoDB slow or errors under load**  
+- Ensure indexes (`rideId`, `driverId`, `customerId`, `createdAt`) exist.  
+- Use Redis cache for frequent reads (search, stats, billing lookups).
+
+
+
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+
+
 
